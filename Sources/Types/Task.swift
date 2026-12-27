@@ -24,6 +24,21 @@ public final class CompressionTask: NSObject, ProgressReporting, @unchecked Send
     private var progressCancellationID = UUID()
     private var _progress: Progress
     private var _writingProgress: Progress
+    private var _lostWakeUpCount = 0
+
+    /// How many times this conversion stood still although its output wanted more data, because
+    /// AVFoundation did not ask for it, and had to be started again. 0 for a healthy conversion.
+    public var lostWakeUpCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lostWakeUpCount
+    }
+
+    internal func recordLostWakeUp() {
+        lock.lock()
+        _lostWakeUpCount += 1
+        lock.unlock()
+    }
 
     /// Getter for cancellation state
     public var isCancelled: Bool {

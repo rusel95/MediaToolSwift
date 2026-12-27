@@ -6,6 +6,12 @@ import ObjCExceptionCatcher
 #endif
 
 extension VideoTool {
+    /// How a track asks to be told that its writer input wants more data. A seam: a test loses the calls.
+    internal typealias MediaDataRequest = (
+        _ input: AVAssetWriterInput,
+        _ queue: DispatchQueue,
+        _ pump: @escaping @Sendable () -> Void
+    ) -> Void
 
     internal static func convertImpl(
         source: URL,
@@ -22,6 +28,9 @@ extension VideoTool {
         overwrite: Bool = false,
         deleteSourceFile: Bool = false,
         progressQueue: DispatchQueue = .main,
+        requestMediaData: @escaping MediaDataRequest = { input, queue, pump in
+            input.requestMediaDataWhenReady(on: queue, using: pump)
+        },
         callback: @escaping (CompressionState) -> Void
     ) async -> CompressionTask {
         let task = CompressionTask(destination: destination)
@@ -41,6 +50,7 @@ extension VideoTool {
             overwrite: overwrite,
             deleteSourceFile: deleteSourceFile,
             progressQueue: progressQueue,
+            requestMediaData: requestMediaData,
             callback: callback
         )
 
@@ -83,12 +93,14 @@ private final class VideoConversionSession: @unchecked Sendable {
     private let overwrite: Bool
     private let deleteSourceFile: Bool
     private let progressQueue: DispatchQueue
+    private let requestMediaData: VideoTool.MediaDataRequest
     private let callbackDelivery: LegacyCallbackDelivery<CompressionState>
 
     private var configuration: PreparedVideoConversion?
     private var pumps: [VideoTrackPump] = []
     private var progress: CompressionVideoProgress?
     private var cancellationHandlerID: UUID?
+    private var wakeUpCheck: DispatchSourceTimer?
     private var isFinishing = false
     private var isTerminal = false
     private var retainedSession: VideoConversionSession?
@@ -109,6 +121,7 @@ private final class VideoConversionSession: @unchecked Sendable {
         overwrite: Bool,
         deleteSourceFile: Bool,
         progressQueue: DispatchQueue,
+        requestMediaData: @escaping VideoTool.MediaDataRequest,
         callback: @escaping (CompressionState) -> Void
     ) {
         let processingQueue = DispatchQueue(label: "MediaToolSwift.video.frame-processing")
@@ -129,6 +142,7 @@ private final class VideoConversionSession: @unchecked Sendable {
         self.overwrite = overwrite
         self.deleteSourceFile = deleteSourceFile
         self.progressQueue = progressQueue
+        self.requestMediaData = requestMediaData
         // Deliberately shares `processingQueue` with the public frame processor.
         // A terminal callback must never overlap an in-flight processor, and the
         // serial queue is what enforces that. Only `.started` and one terminal
@@ -402,10 +416,42 @@ private final class VideoConversionSession: @unchecked Sendable {
 
     private func startPumpsOnQueue() {
         for index in pumps.indices {
-            let input = pumps[index].input
-            input.requestMediaDataWhenReady(on: stateQueue) { [weak self] in
+            requestMediaData(pumps[index].input, stateQueue) { [weak self] in
                 self?.pumpOnQueue(at: index)
             }
+        }
+        startWakeUpCheckOnQueue()
+    }
+
+    /// A pump that finds its input full returns and leaves the rest to AVFoundation's next call. That
+    /// call has been seen not to come (the input ready, the reader with more to give, no thread doing
+    /// anything), and then the conversion never ends. So look once a second whether a track is waiting
+    /// for nothing.
+    private func startWakeUpCheckOnQueue() {
+        let timer = DispatchSource.makeTimerSource(queue: stateQueue)
+        timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1), leeway: .milliseconds(100))
+        timer.setEventHandler { [weak self] in
+            self?.restartTracksThatLostTheirWakeUpOnQueue()
+        }
+        wakeUpCheck = timer
+        timer.resume()
+    }
+
+    private func stopWakeUpCheckOnQueue() {
+        wakeUpCheck?.cancel()
+        wakeUpCheck = nil
+    }
+
+    private func restartTracksThatLostTheirWakeUpOnQueue() {
+        // A copy: pumping one track can end the conversion and empty `pumps`.
+        for (index, pump) in pumps.enumerated() where !isTerminal && !isFinishing && pump.hasLostWakeUp() {
+            // The calls may have stopped for good, and an input can only be asked for them once. At one
+            // look a second a long video would then take hours, so from here on look often.
+            if task.lostWakeUpCount == 0 {
+                wakeUpCheck?.schedule(deadline: .now(), repeating: .milliseconds(50))
+            }
+            task.recordLostWakeUp()
+            pumpOnQueue(at: index)
         }
     }
 
@@ -420,6 +466,7 @@ private final class VideoConversionSession: @unchecked Sendable {
 
         let pump = pumps[index]
         guard !pump.isFinished, !pump.isProcessing else { return }
+        pump.turns += 1
 
         var processedSamples = 0
         while pump.input.isReadyForMoreMediaData, processedSamples < 8 {
@@ -664,6 +711,7 @@ private final class VideoConversionSession: @unchecked Sendable {
         }
 
         isFinishing = true
+        stopWakeUpCheckOnQueue()
         progress?.complete()
         // Safe to cancel directly, unlike the terminal paths: every pump has
         // already finished, so no read can be in flight on `readQueue`.
@@ -790,6 +838,7 @@ private final class VideoConversionSession: @unchecked Sendable {
     private func completeTerminalOnQueue(_ state: CompressionState) {
         guard !isTerminal else { return }
         isTerminal = true
+        stopWakeUpCheckOnQueue()
         task.removeCancellationHandler(cancellationHandlerID)
         cancellationHandlerID = nil
 
@@ -859,6 +908,10 @@ private final class VideoTrackPump {
     let readsAsynchronously: Bool
     var isFinished = false
     var isProcessing = false
+    /// How many times this track has been pumped.
+    var turns = 0
+    /// `turns` at the last check, when that check found the input ready.
+    private var turnsWhenLastReady: Int?
     private var pendingSamples: [CMSampleBuffer] = []
 
     init(
@@ -895,6 +948,18 @@ private final class VideoTrackPump {
         case .metadata:
             return .failedToWriteVideo
         }
+    }
+
+    /// Asked at every check. True when the input was ready at the previous one, is ready now, and nothing
+    /// has pumped the track in between, so the call that should have done it is not coming. One look is
+    /// not enough: the input may have become ready a moment ago, with the call on its way.
+    func hasLostWakeUp() -> Bool {
+        guard !isFinished, !isProcessing, input.isReadyForMoreMediaData else {
+            turnsWhenLastReady = nil
+            return false
+        }
+        defer { turnsWhenLastReady = turns }
+        return turnsWhenLastReady == turns
     }
 
     func popPendingSample() -> CMSampleBuffer? {
