@@ -39,15 +39,18 @@ final class VideoLostWakeUpTests: XCTestCase {
         XCTAssertEqual(frames, 40)
     }
 
+    /// The clip is large because the check first looks after a second and needs two looks to see a loss.
     func testOrdinaryEncodeReportsNoLostWakeUp() async throws {
-        let source = try await makeClip(frameCount: 90)
+        let source = try await makeClip(frameCount: 900, width: 1920, height: 1080)
+        let began = Date()
         let conversion = try await start(source) { input, queue, pump in
             input.requestMediaDataWhenReady(on: queue, using: pump)
         }
 
-        await fulfillment(of: [conversion.terminal], timeout: 60)
+        await fulfillment(of: [conversion.terminal], timeout: 120)
 
         XCTAssertNotNil(conversion.completedInfo, "ended as \(String(describing: conversion.state.read()))")
+        XCTAssertGreaterThan(Date().timeIntervalSince(began), 2.5, "over before the second look; make the clip longer")
         XCTAssertEqual(conversion.task.lostWakeUpCount, 0)
     }
 
@@ -131,18 +134,18 @@ final class VideoLostWakeUpTests: XCTestCase {
         return directory
     }
 
-    private func makeClip(frameCount: Int) async throws -> URL {
+    private func makeClip(frameCount: Int, width: Int = 320, height: Int = 240) async throws -> URL {
         let url = try makeDirectory().appendingPathComponent("source.mov")
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: 320,
-            AVVideoHeightKey: 240
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height
         ])
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey as String: 320,
-            kCVPixelBufferHeightKey as String: 240
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height
         ])
         writer.add(input)
         XCTAssertTrue(writer.startWriting())
