@@ -1,0 +1,170 @@
+@preconcurrency import AVFoundation
+import XCTest
+@testable import MediaToolSwift
+
+/// A source may record more than it shows: an iPhone Live Photo clip is 1920×1440 with a clean
+/// aperture of 1744×1308. A re-encode must hold the shown picture, not the whole recorded frame.
+/// The fixture paints what the aperture hides red.
+final class VideoCleanApertureTests: XCTestCase {
+    private let encoded = CGSize(width: 640, height: 480)
+    private let shown = CGRect(x: 48, y: 16, width: 576, height: 432) // top-left origin
+
+    func testReencodeKeepsOnlyTheShownPictureAtEveryRotation() async throws {
+        for degrees in [0.0, 90, 180, 270] {
+            for processes in [false, true] {
+                let edits: Set<VideoOperation> = processes
+                    ? [.process(.imageComposition { image, _, _ in image })]
+                    : []
+                let source = try await makeClip(degrees: degrees)
+                let copy = try await convert(source, edit: edits)
+
+                let frame = try await shownFrame(copy)
+                let turned = degrees == 90 || degrees == 270
+                let expected = turned ? CGSize(width: 432, height: 576) : CGSize(width: 576, height: 432)
+                XCTAssertEqual(CGSize(width: frame.width, height: frame.height), expected, "\(degrees)° \(processes)")
+                XCTAssertLessThan(try redShare(frame), 0.005, "\(degrees)° \(processes)")
+            }
+        }
+    }
+
+    /// A caller's own crop is measured against the shown picture: its bottom-left quarter here.
+    func testCropIsMeasuredAgainstTheShownPicture() async throws {
+        let source = try await makeClip(degrees: 0)
+        let copy = try await convert(source, edit: [.crop(Crop(origin: .zero, size: CGSize(width: 288, height: 216)))])
+
+        let frame = try await shownFrame(copy)
+
+        XCTAssertEqual(CGSize(width: frame.width, height: frame.height), CGSize(width: 288, height: 216))
+        XCTAssertLessThan(try redShare(frame), 0.005)
+        let center = try pixel(frame, x: 144, y: 108)
+        XCTAssertGreaterThan(center.green, 150, "the bottom-left block is green, got \(center)")
+        XCTAssertLessThan(center.blue, 130, "the bottom-left block is green, got \(center)")
+    }
+
+    private func convert(_ source: URL, edit: Set<VideoOperation>) async throws -> URL {
+        let destination = try makeDirectory().appendingPathComponent("copy.mov")
+        let finished = expectation(description: "finished")
+        let failure = LockedValue<String?>(nil)
+        _ = await VideoTool.convert(
+            source: source,
+            destination: destination,
+            videoSettings: .init(codec: .hevc, bitrate: .value(2_000_000), edit: edit)
+        ) { state in
+            switch state {
+            case .completed: finished.fulfill()
+            case .failed(let error): failure.set("\(error)"); finished.fulfill()
+            case .cancelled: failure.set("cancelled"); finished.fulfill()
+            case .started: break
+            }
+        }
+        await fulfillment(of: [finished], timeout: 60)
+        XCTAssertNil(failure.read())
+        return destination
+    }
+
+    private func shownFrame(_ url: URL) async throws -> CGImage {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
+        generator.apertureMode = .cleanAperture
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        return try generator.copyCGImage(at: .zero, actualTime: nil)
+    }
+
+    private func pixel(_ image: CGImage, x: Int, y: Int) throws -> (red: Int, green: Int, blue: Int) {
+        let bytes = try bytes(image)
+        let index = (y * image.width + x) * 4
+        return (Int(bytes[index]), Int(bytes[index + 1]), Int(bytes[index + 2]))
+    }
+
+    private func redShare(_ image: CGImage) throws -> Double {
+        let bytes = try bytes(image)
+        var red = 0
+        for index in stride(from: 0, to: bytes.count, by: 4)
+        where bytes[index] > 180 && bytes[index + 1] < 80 && bytes[index + 2] < 80 {
+            red += 1
+        }
+        return Double(red) / Double(image.width * image.height)
+    }
+
+    private func bytes(_ image: CGImage) throws -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: image.width * image.height * 4)
+        try bytes.withUnsafeMutableBytes { buffer in
+            let context = try XCTUnwrap(CGContext(
+                data: buffer.baseAddress, width: image.width, height: image.height, bitsPerComponent: 8,
+                bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        }
+        return bytes
+    }
+
+    private func makeDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MediaToolCleanAperture-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return directory
+    }
+
+    private func makeClip(degrees: Double) async throws -> URL {
+        let url = try makeDirectory().appendingPathComponent("source.mov")
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: Int(encoded.width),
+            AVVideoHeightKey: Int(encoded.height),
+            AVVideoCleanApertureKey: [
+                AVVideoCleanApertureWidthKey: Int(shown.width),
+                AVVideoCleanApertureHeightKey: Int(shown.height),
+                AVVideoCleanApertureHorizontalOffsetKey: Int(shown.midX - encoded.width / 2),
+                AVVideoCleanApertureVerticalOffsetKey: Int(shown.midY - encoded.height / 2)
+            ]
+        ])
+        input.transform = CGAffineTransform(rotationAngle: degrees * .pi / 180)
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: Int(encoded.width),
+            kCVPixelBufferHeightKey as String: Int(encoded.height)
+        ])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+
+        let pool = try XCTUnwrap(adaptor.pixelBufferPool)
+        for frame in 0..<8 {
+            while !input.isReadyForMoreMediaData {
+                try await Task.sleep(nanoseconds: 2_000_000)
+            }
+            var created: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &created)
+            let pixels = try XCTUnwrap(created)
+            try paint(pixels)
+            XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 30)))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+        return url
+    }
+
+    private func paint(_ buffer: CVPixelBuffer) throws {
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        let context = try XCTUnwrap(CGContext(
+            data: CVPixelBufferGetBaseAddress(buffer), width: Int(encoded.width), height: Int(encoded.height),
+            bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer), space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ))
+        context.translateBy(x: 0, y: encoded.height) // top-left origin, like the aperture's offsets
+        context.scaleBy(x: 1, y: -1)
+        context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        context.fill(CGRect(origin: .zero, size: encoded))
+        // Grey everywhere the aperture shows, with a green block in its bottom-left quarter.
+        context.setFillColor(red: 0.5, green: 0.5, blue: 0.5, alpha: 1)
+        context.fill(shown)
+        context.setFillColor(red: 0.2, green: 0.7, blue: 0.3, alpha: 1)
+        context.fill(CGRect(x: shown.minX, y: shown.midY, width: shown.width / 2, height: shown.height / 2))
+    }
+}

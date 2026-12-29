@@ -28,6 +28,10 @@ internal struct VideoTrackAnalyzer {
         /// Video orientation from track transform
         internal let orientation: VideoOrientation
 
+        /// The part of the picture the source tells a player to show (its clean aperture), in
+        /// display coordinates with the origin bottom-left as in Core Image, or `nil` for all of it
+        internal let cleanApertureRect: CGRect?
+
         /// Nominal frame rate (frames per second)
         internal let nominalFrameRate: Float
 
@@ -145,6 +149,11 @@ internal struct VideoTrackAnalyzer {
             encodedSize: encodedSize,
             pixelAspectRatio: formatDescription.pixelAspectRatio,
             orientation: orientation,
+            cleanApertureRect: Self.cleanApertureRect(
+                formatDescription: formatDescription,
+                encodedSize: encodedSize,
+                transform: fixedPreferredTransform
+            ),
             nominalFrameRate: nominalFrameRate,
             timeScale: timeScale,
             duration: duration,
@@ -156,6 +165,33 @@ internal struct VideoTrackAnalyzer {
             colorTransferFunction: colorTransferFunction,
             bitsPerComponent: bitsPerComponent,
             estimatedDataRate: estimatedDataRate
+        )
+    }
+
+    /// An iPhone Live Photo clip records 1920×1440 and shows the middle 1744×1308. Both readers
+    /// hand over the whole recorded frame, so the encode has to be told which part is the picture.
+    /// Anamorphic sources are left as they are: their aperture would also need the pixel aspect ratio.
+    private static func cleanApertureRect(
+        formatDescription: CMFormatDescription,
+        encodedSize: CGSize,
+        transform: CGAffineTransform
+    ) -> CGRect? {
+        if let ratio = formatDescription.pixelAspectRatio,
+           ratio.horizontalSpacing != ratio.verticalSpacing {
+            return nil
+        }
+        let frame = CGRect(origin: .zero, size: encodedSize)
+        let aperture = CMVideoFormatDescriptionGetCleanAperture(formatDescription, originIsAtTopLeft: true)
+            .intersection(frame)
+        guard !aperture.isEmpty, aperture != frame else { return nil }
+
+        let turnedFrame = frame.applying(transform)
+        let turned = aperture.applying(transform)
+        return CGRect(
+            x: (turned.minX - turnedFrame.minX).rounded(),
+            y: (turnedFrame.maxY - turned.maxY).rounded(),
+            width: turned.width.rounded(.down),
+            height: turned.height.rounded(.down)
         )
     }
 

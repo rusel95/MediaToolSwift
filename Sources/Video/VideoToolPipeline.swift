@@ -116,18 +116,30 @@ extension VideoTool {
 
         // MARK: - Phase 4: Calculate Output Size
 
+        // What the source shows is what gets sized and encoded. The pixel-buffer processors
+        // receive the decoded frame as it is, so they keep seeing all of it.
+        var cleanApertureRect: CGRect?
+        #if !os(visionOS)
+        switch frameProcessor {
+        case nil, .imageComposition:
+            cleanApertureRect = analysis.cleanApertureRect
+        default:
+            break
+        }
+        #endif
+
         let sizeCalculator = VideoSizeCalculator()
         let sizeResult = try sizeCalculator.calculate(
             settings: videoSettings.size,
-            sourceSize: analysis.sourceVideoSize,
+            sourceSize: cleanApertureRect?.size ?? analysis.sourceVideoSize,
             operations: videoSettings.edit,
             orientation: analysis.orientation
         )
 
         var targetVideoSize = sizeResult.targetSize
         let videoSize = sizeResult.resolvedSizeOption
-        let effectiveCropRect = sizeResult.cropRect
-        let preservesSourcePixelAspectRatio = effectiveCropRect == nil && !sizeResult.needsResize
+        var effectiveCropRect = sizeResult.cropRect
+        var preservesSourcePixelAspectRatio = effectiveCropRect == nil && !sizeResult.needsResize
 
         let useVideoAdaptor = frameProcessor?.requirePixelAdaptor == true
         var useVideoComposition = frameProcessor?.canCrop != true && effectiveCropRect != nil
@@ -266,7 +278,7 @@ extension VideoTool {
         if codecResolution.codecChanged == false,
            bitrateResult.bitrateChanged == false,
            videoSettings.quality == defaultSettings.quality,
-           targetVideoSize == analysis.encodedSize,
+           targetVideoSize == (cleanApertureRect == nil ? analysis.encodedSize : analysis.naturalSize),
            variables.frameRate == defaultSettings.frameRate,
            !(videoSettings.preserveAlphaChannel == false && analysis.hasAlpha == true),
            videoSettings.profile?.rawValue == defaultSettings.profile?.rawValue,
@@ -278,6 +290,21 @@ extension VideoTool {
                 variables.hasChanges = false
             }
         }
+
+        // A re-encode starts from the whole recorded frame, so the composition cuts off what the
+        // clean aperture hides. Passthrough keeps the source's own format description instead.
+        #if !os(visionOS)
+        if variables.hasChanges, let aperture = cleanApertureRect {
+            useVideoComposition = true
+            effectiveCropRect = (effectiveCropRect ?? CGRect(origin: .zero, size: aperture.size))
+                .offsetBy(dx: aperture.minX, dy: aperture.minY)
+            preservesSourcePixelAspectRatio = false
+            // The compositor bakes in the source orientation: these are the display dimensions.
+            targetVideoSize = sizeResult.targetSize
+            videoParameters[AVVideoWidthKey] = targetVideoSize.width
+            videoParameters[AVVideoHeightKey] = targetVideoSize.height
+        }
+        #endif
 
         // MARK: - Phase 8: Setup Reader/Writer
 
