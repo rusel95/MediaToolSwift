@@ -16,13 +16,14 @@ final class VideoCleanApertureTests: XCTestCase {
                     ? [.process(.imageComposition { image, _, _ in image })]
                     : []
                 let source = try await makeClip(degrees: degrees)
-                let copy = try await convert(source, edit: edits)
+                let (copy, info) = try await convert(source, edit: edits)
 
                 let frame = try await shownFrame(copy)
                 let turned = degrees == 90 || degrees == 270
                 let expected = turned ? CGSize(width: 432, height: 576) : CGSize(width: 576, height: 432)
                 XCTAssertEqual(CGSize(width: frame.width, height: frame.height), expected, "\(degrees)° \(processes)")
                 XCTAssertLessThan(try redShare(frame), 0.005, "\(degrees)° \(processes)")
+                XCTAssertEqual(info?.resolution, expected, "\(degrees)° \(processes)")
             }
         }
     }
@@ -30,7 +31,7 @@ final class VideoCleanApertureTests: XCTestCase {
     /// A caller's own crop is measured against the shown picture: its bottom-left quarter here.
     func testCropIsMeasuredAgainstTheShownPicture() async throws {
         let source = try await makeClip(degrees: 0)
-        let copy = try await convert(source, edit: [.crop(Crop(origin: .zero, size: CGSize(width: 288, height: 216)))])
+        let (copy, _) = try await convert(source, edit: [.crop(Crop(origin: .zero, size: CGSize(width: 288, height: 216)))])
 
         let frame = try await shownFrame(copy)
 
@@ -41,25 +42,48 @@ final class VideoCleanApertureTests: XCTestCase {
         XCTAssertLessThan(center.blue, 130, "the bottom-left block is green, got \(center)")
     }
 
-    private func convert(_ source: URL, edit: Set<VideoOperation>) async throws -> URL {
+    /// Cutting off the hidden border is no reason to move an 8-bit source to a 10-bit profile.
+    func testPlainReencodeStaysEightBit() async throws {
+        let (copy, _) = try await convert(makeClip(degrees: 90), edit: [])
+
+        let track = await AVURLAsset(url: copy).getFirstTrack(withMediaType: .video)
+        let formats = await track?.getFormatDescriptions() ?? []
+        let format = try XCTUnwrap(formats.first)
+        let extensions = try XCTUnwrap(CMFormatDescriptionGetExtensions(format) as? [String: Any])
+        let atoms = try XCTUnwrap(extensions["SampleDescriptionExtensionAtoms"] as? [String: Any])
+        let configuration = try XCTUnwrap(atoms["hvcC"] as? Data)
+        XCTAssertEqual(configuration[configuration.startIndex + 1] & 0x1F, 1, "HEVC profile: 1 is Main, 2 is Main10")
+    }
+
+    /// Nothing to change means nothing is re-encoded, a mirrored quarter turn included.
+    func testMirroredQuarterTurnStillPassesThrough() async throws {
+        let source = try await makeClip(degrees: 0, transform: CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0))
+        let (_, failure) = try await run(source, settings: .init(bitrate: .value(1_000_000_000)))
+
+        XCTAssertTrue(failure?.contains("redundant") == true, "expected passthrough, got \(failure ?? "a re-encode")")
+    }
+
+    private func convert(_ source: URL, edit: Set<VideoOperation>) async throws -> (URL, VideoInfo?) {
+        let (copy, result) = try await run(source, settings: .init(codec: .hevc, bitrate: .value(2_000_000), edit: edit))
+        XCTAssertNil(result)
+        return (copy.url, copy.info)
+    }
+
+    private func run(_ source: URL, settings: CompressionVideoSettings) async throws -> ((url: URL, info: VideoInfo?), String?) {
         let destination = try makeDirectory().appendingPathComponent("copy.mov")
         let finished = expectation(description: "finished")
         let failure = LockedValue<String?>(nil)
-        _ = await VideoTool.convert(
-            source: source,
-            destination: destination,
-            videoSettings: .init(codec: .hevc, bitrate: .value(2_000_000), edit: edit)
-        ) { state in
+        let info = LockedValue<VideoInfo?>(nil)
+        _ = await VideoTool.convert(source: source, destination: destination, videoSettings: settings) { state in
             switch state {
-            case .completed: finished.fulfill()
+            case .completed(let media): info.set(media as? VideoInfo); finished.fulfill()
             case .failed(let error): failure.set("\(error)"); finished.fulfill()
             case .cancelled: failure.set("cancelled"); finished.fulfill()
             case .started: break
             }
         }
         await fulfillment(of: [finished], timeout: 60)
-        XCTAssertNil(failure.read())
-        return destination
+        return ((destination, info.read()), failure.read())
     }
 
     private func shownFrame(_ url: URL) async throws -> CGImage {
@@ -108,7 +132,7 @@ final class VideoCleanApertureTests: XCTestCase {
         return directory
     }
 
-    private func makeClip(degrees: Double) async throws -> URL {
+    private func makeClip(degrees: Double, transform: CGAffineTransform? = nil) async throws -> URL {
         let url = try makeDirectory().appendingPathComponent("source.mov")
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
@@ -122,7 +146,7 @@ final class VideoCleanApertureTests: XCTestCase {
                 AVVideoCleanApertureVerticalOffsetKey: Int(shown.midY - encoded.height / 2)
             ]
         ])
-        input.transform = CGAffineTransform(rotationAngle: degrees * .pi / 180)
+        input.transform = transform ?? CGAffineTransform(rotationAngle: degrees * .pi / 180)
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: Int(encoded.width),

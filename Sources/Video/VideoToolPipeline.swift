@@ -278,7 +278,7 @@ extension VideoTool {
         if codecResolution.codecChanged == false,
            bitrateResult.bitrateChanged == false,
            videoSettings.quality == defaultSettings.quality,
-           targetVideoSize == (cleanApertureRect == nil ? analysis.encodedSize : analysis.naturalSize),
+           cleanApertureRect == nil ? targetVideoSize == analysis.encodedSize : !sizeResult.needsResize,
            variables.frameRate == defaultSettings.frameRate,
            !(videoSettings.preserveAlphaChannel == false && analysis.hasAlpha == true),
            videoSettings.profile?.rawValue == defaultSettings.profile?.rawValue,
@@ -300,6 +300,7 @@ extension VideoTool {
                 .offsetBy(dx: aperture.minX, dy: aperture.minY)
             preservesSourcePixelAspectRatio = false
             // The compositor bakes in the source orientation: these are the display dimensions.
+            variables.orientation = .landscape
             targetVideoSize = sizeResult.targetSize
             videoParameters[AVVideoWidthKey] = targetVideoSize.width
             videoParameters[AVVideoHeightKey] = targetVideoSize.height
@@ -311,9 +312,12 @@ extension VideoTool {
         var convertsColorPrimaries = false
 
         func configureVideoInput() throws {
-            // Set composition profiles before the writer captures its settings.
+            // Set composition profiles before the writer captures its settings. A composition that
+            // only cuts off a clean aperture keeps the profile the plain track path would give.
             let bitsPerComponent = analysis.bitsPerComponent ?? (analysis.isHDR ? 10 : 8)
-            if useVideoComposition, videoSettings.profile == nil,
+            let onlyCutsAperture = cleanApertureRect != nil && sizeResult.cropRect == nil
+                && frameProcessor == nil && !convertsColorPrimaries
+            if useVideoComposition, !onlyCutsAperture, videoSettings.profile == nil,
                let profile = CompressionVideoProfile.profile(for: codecResolution.codec, bitsPerComponent: bitsPerComponent) {
                 videoCompressionSettings[AVVideoProfileLevelKey] = profile.rawValue
                 videoParameters[AVVideoCompressionPropertiesKey] = videoCompressionSettings
