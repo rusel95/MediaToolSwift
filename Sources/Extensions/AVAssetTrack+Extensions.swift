@@ -106,8 +106,9 @@ internal extension AVAssetTrack {
     /// Transform orientation
     func getOrientation() async -> VideoOrientation {
         let transform = await getPreferredTransform()
-        if (transform.a == 0 && transform.b == 1.0 && transform.c == -1.0 && transform.d == 0) ||
-            (transform.a == 0 && transform.b == -1.0 && transform.c == 1.0 && transform.d == 0) {
+        // A quarter turn swaps width and height whether or not it also mirrors the picture,
+        // so this covers all four: (0, ±1, ±1, 0).
+        if transform.a == 0 && transform.d == 0 && abs(transform.b) == 1 && abs(transform.c) == 1 {
             return .portrait
         } else {
             return .landscape
