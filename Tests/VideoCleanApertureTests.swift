@@ -63,6 +63,32 @@ final class VideoCleanApertureTests: XCTestCase {
         XCTAssertTrue(failure?.contains("redundant") == true, "expected passthrough, got \(failure ?? "a re-encode")")
     }
 
+    /// A mirrored quarter turn swaps the axes like any other quarter turn. Without a clean
+    /// aperture the output size comes from the track's orientation, so that has to say so.
+    func testMirroredQuarterTurnWithoutApertureStaysUpright() async throws {
+        let transforms = [
+            CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0),
+            CGAffineTransform(a: 0, b: -1, c: -1, d: 0, tx: encoded.height, ty: encoded.width)
+        ]
+        for transform in transforms {
+            for processes in [false, true] {
+                let edits: Set<VideoOperation> = processes
+                    ? [.process(.imageComposition { image, _, _ in image })]
+                    : []
+                let source = try await makeClip(degrees: 0, transform: transform, aperture: false)
+                let (copy, info) = try await convert(source, edit: edits)
+
+                let original = try await shownFrame(source)
+                let frame = try await shownFrame(copy)
+                let expected = CGSize(width: encoded.height, height: encoded.width)
+                let label = "b=\(transform.b) processes=\(processes)"
+                XCTAssertEqual(CGSize(width: frame.width, height: frame.height), expected, label)
+                XCTAssertEqual(info?.resolution, expected, label)
+                XCTAssertLessThan(try meanDifference(original, frame), 8, label)
+            }
+        }
+    }
+
     private func convert(_ source: URL, edit: Set<VideoOperation>) async throws -> (URL, VideoInfo?) {
         let (copy, result) = try await run(source, settings: .init(codec: .hevc, bitrate: .value(2_000_000), edit: edit))
         XCTAssertNil(result)
@@ -111,15 +137,24 @@ final class VideoCleanApertureTests: XCTestCase {
         return Double(red) / Double(image.width * image.height)
     }
 
-    private func bytes(_ image: CGImage) throws -> [UInt8] {
-        var bytes = [UInt8](repeating: 0, count: image.width * image.height * 4)
+    /// Mean channel difference, with `image` drawn at the size of `copy`.
+    private func meanDifference(_ image: CGImage, _ copy: CGImage) throws -> Double {
+        let a = try bytes(image, size: (copy.width, copy.height))
+        let b = try bytes(copy)
+        let total = a.indices.reduce(0) { $0 + abs(Int(a[$1]) - Int(b[$1])) }
+        return Double(total) / Double(copy.width * copy.height * 3)
+    }
+
+    private func bytes(_ image: CGImage, size: (width: Int, height: Int)? = nil) throws -> [UInt8] {
+        let (width, height) = size ?? (image.width, image.height)
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
         try bytes.withUnsafeMutableBytes { buffer in
             let context = try XCTUnwrap(CGContext(
-                data: buffer.baseAddress, width: image.width, height: image.height, bitsPerComponent: 8,
-                bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
             ))
-            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         }
         return bytes
     }
@@ -132,20 +167,29 @@ final class VideoCleanApertureTests: XCTestCase {
         return directory
     }
 
-    private func makeClip(degrees: Double, transform: CGAffineTransform? = nil) async throws -> URL {
+    private func makeClip(degrees: Double, transform: CGAffineTransform? = nil, aperture: Bool = true) async throws -> URL {
         let url = try makeDirectory().appendingPathComponent("source.mov")
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
-        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+        var settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: Int(encoded.width),
             AVVideoHeightKey: Int(encoded.height),
-            AVVideoCleanApertureKey: [
+            // Tagged BT.709 as camera clips are; untagged, the composition shifts the colours.
+            AVVideoColorPropertiesKey: [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
+            ]
+        ]
+        if aperture {
+            settings[AVVideoCleanApertureKey] = [
                 AVVideoCleanApertureWidthKey: Int(shown.width),
                 AVVideoCleanApertureHeightKey: Int(shown.height),
                 AVVideoCleanApertureHorizontalOffsetKey: Int(shown.midX - encoded.width / 2),
                 AVVideoCleanApertureVerticalOffsetKey: Int(shown.midY - encoded.height / 2)
             ]
-        ])
+        }
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         input.transform = transform ?? CGAffineTransform(rotationAngle: degrees * .pi / 180)
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
@@ -164,7 +208,7 @@ final class VideoCleanApertureTests: XCTestCase {
             var created: CVPixelBuffer?
             CVPixelBufferPoolCreatePixelBuffer(nil, pool, &created)
             let pixels = try XCTUnwrap(created)
-            try paint(pixels)
+            try paint(pixels, shown: aperture ? shown : CGRect(origin: .zero, size: encoded))
             XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 30)))
         }
         input.markAsFinished()
@@ -173,7 +217,7 @@ final class VideoCleanApertureTests: XCTestCase {
         return url
     }
 
-    private func paint(_ buffer: CVPixelBuffer) throws {
+    private func paint(_ buffer: CVPixelBuffer, shown: CGRect) throws {
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
         let context = try XCTUnwrap(CGContext(
